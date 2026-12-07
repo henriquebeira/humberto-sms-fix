@@ -87,40 +87,41 @@ rotina_upd_segura = bytearray([
 rom[addr_upd_segura : addr_upd_segura + len(rotina_upd_segura)] = rotina_upd_segura
 rom[idx_upd : idx_upd + 3] = bytearray([0xC3, addr_upd_segura & 0xFF, (addr_upd_segura >> 8) & 0xFF])
 
-# 5. Procura um bloco livre de 64 bytes (0x00 ou 0xFF) no Banco 1 (0x4000..0x7FA0)
-#    para hospedar a limpeza de RAM ($C000..$DFFF) + BootDelayLoop ($4000) do Mega Drive!
+# 5. Procura bloco livre de 64 bytes no Banco 1 (antes de 0x7F80 para não encostar no header SDSC!)
 addr_boot_hw = None
-for addr in range(0x4000, 0x7FA0):
+for addr in range(0x4000, 0x7F50):
     bloco = rom[addr-8 : addr+64]
     if all(b == 0xFF for b in bloco) or all(b == 0x00 for b in bloco):
         addr_boot_hw = addr
         break
 
-assert addr_boot_hw is not None, "Nenhum bloco livre de 64 bytes encontrado no Banco 1!"
-print(f"Espaço livre encontrado no Banco 1 em {hex(addr_boot_hw)} para Cold Boot (Mega Drive).")
+assert addr_boot_hw is not None, "Nenhum bloco livre encontrado no Banco 1!"
+
+# Lê dinamicamente o salto em 0x0000..0x0005 (F3 ED 56 C3 LL HH)
+assert rom[0x0000:0x0004] == bytearray([0xF3, 0xED, 0x56, 0xC3]), f"Boot inesperado: {rom[0x0000:0x0006].hex(' ')}"
+main_lo, main_hi = rom[0x0004], rom[0x0005]
+print(f"Main original encontrado em: {hex(main_lo | (main_hi << 8))} | Cold Boot em: {hex(addr_boot_hw)}")
 
 rotina_boot_real_hw = bytearray([
-    # Zera toda a RAM ($C000..$DFFF) para apagar lixo do EverDrive (elimina o 'A' fantasma!)
+    # Zera toda a RAM ($C000..$DFFF) para apagar lixo do EverDrive
     0x21, 0x00, 0xC0,       # LD HL, 0xC000
     0x11, 0x01, 0xC0,       # LD DE, 0xC001
     0x01, 0xFF, 0x1F,       # LD BC, 0x1FFF
     0x36, 0x00,             # LD (HL), 0x00
     0xED, 0xB0,             # LDIR
 
-    # BootDelayLoop ($4000) para estabilizar VDP do Mega Drive após chaveamento do flashcart
+    # BootDelayLoop ($4000) para estabilizar VDP do Mega Drive
     0x01, 0x00, 0x40,       # LD BC, 0x4000
     0x0B,                   # loop: DEC BC
     0x78,                   # LD A, B
     0xB1,                   # OR C
     0x20, 0xFB,             # JR NZ, loop
 
-    # Salta para o main original (0x0401)
-    0xC3, 0x01, 0x04        # JP 0x0401
+    # Salta para o main original lido dinamicamente
+    0xC3, main_lo, main_hi  # JP main
 ])
 rom[addr_boot_hw : addr_boot_hw + len(rotina_boot_real_hw)] = rotina_boot_real_hw
 
-# Atualiza apenas o destino do JP em 0x0003..0x0005 (mantendo F3 ED 56 C3 intactos!)
-assert rom[0x0000:0x0006] == bytearray([0xF3, 0xED, 0x56, 0xC3, 0x01, 0x04]), "Boot inesperado!"
 rom[0x0004] = addr_boot_hw & 0xFF
 rom[0x0005] = (addr_boot_hw >> 8) & 0xFF
 
@@ -135,7 +136,7 @@ for i in range(0x0000, 0x4000):
 # 7. Checksum TMR SEGA em 0x7FFA
 csum = calcular_checksum_sms(rom, 0x8000)
 struct.pack_into("<H", rom, 0x7FFA, csum)
-print(f"Sucesso! Cold Boot em {hex(addr_boot_hw)}, Checksum: {hex(csum)}")
+print(f"Sucesso! Checksum: {hex(csum)}")
 
 with open(OUTPUT_ROM, "wb") as f:
     f.write(rom)
