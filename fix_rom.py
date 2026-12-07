@@ -14,90 +14,50 @@ def calcular_checksum_sms(data, tamanho_calculo):
 with open(INPUT_ROM, "rb") as f:
     rom = bytearray(f.read())
 
-tamanho_original = len(rom)
-print(f"Tamanho original: {tamanho_original} bytes ({hex(tamanho_original)})")
-print(f"Header 0x7FF0..0x7FFF: {rom[0x7FF0:0x8000].hex(' ')}")
-print(f"Boot 0x0000..0x0010: {rom[0x0000:0x0010].hex(' ')}")
-print(f"INT 0x0038..0x0045: {rom[0x0038:0x0045].hex(' ')}")
+# 1. Corrige o byte de tamanho do Header TMR SEGA em 0x7FFF
+# Estava 0x4C (Export + 32KB). Mudamos para 0x4E (Export + 64KB)
+rom[0x7FFF] = 0x4E
+print(f"Byte 0x7FFF atualizado para: {hex(rom[0x7FFF])}")
 
-# 1. Expande para a próxima potência de 2 (ex: 128KB = 131072 bytes)
-tamanho_alvo = 32768
-while tamanho_alvo < tamanho_original:
-    tamanho_alvo *= 2
+# 2. Procura todas as escritas no Registrador 1 do VDP (LD A, val -> 3E XX; OUT (0xBF), A -> D3 BF; LD A, 0x81 -> 3E 81; OUT (0xBF), A -> D3 BF)
+# Se o jogo escrever no Reg 1 com o bit 6 (0x40 = Screen ON) desligado, ativamos o bit 6!
+alteracoes_vdp = 0
+for i in range(len(rom) - 8):
+    # Padrão: 3E <val> D3 BF 3E 81 D3 BF
+    if (rom[i] == 0x3E and rom[i+2] == 0xD3 and rom[i+3] == 0xBF and
+        rom[i+4] == 0x3E and rom[i+5] == 0x81 and rom[i+6] == 0xD3 and rom[i+7] == 0xBF):
+        val_reg1 = rom[i+1]
+        print(f"Encontrado escrita VDP Reg 1 em {hex(i)}: valor = {hex(val_reg1)}")
+        # Garante bit 6 (0x40 = Display Enable) ativo
+        if (val_reg1 & 0x40) == 0:
+            rom[i+1] = val_reg1 | 0x40
+            alteracoes_vdp += 1
+            print(f"  -> Corrigido para {hex(rom[i+1])} (Display ON)")
 
-if tamanho_original < tamanho_alvo:
-    rom.extend(b'\xFF' * (tamanho_alvo - tamanho_original))
-    print(f"Expandido para: {tamanho_alvo} bytes")
+    # Verifica também escrita no Reg 0 (0x80) para garantir Mode 4 (bit 2 = 0x04)
+    if (rom[i] == 0x3E and rom[i+2] == 0xD3 and rom[i+3] == 0xBF and
+        rom[i+4] == 0x3E and rom[i+5] == 0x80 and rom[i+6] == 0xD3 and rom[i+7] == 0xBF):
+        val_reg0 = rom[i+1]
+        print(f"Encontrado escrita VDP Reg 0 em {hex(i)}: valor = {hex(val_reg0)}")
 
-# 2. Procura um bloco vazio real de 32 bytes dentro dos primeiros 32KB (0x0100 a 0x7FEF)
-# Apenas trechos preenchidos com 0xFF ou 0x00 contínuos são considerados livres
-hook_addr = None
-for addr in range(0x0100, 0x7FC0):
-    bloco = rom[addr:addr+32]
-    if all(b == 0xFF for b in bloco) or all(b == 0x00 for b in bloco):
-        # Confirma margem de segurança de 8 bytes antes e depois
-        margem = rom[addr-8:addr+40]
-        if all(b == bloco[0] for b in margem):
-            hook_addr = addr
-            break
+# 3. Também verifica se o jogo usa porta de controle VDP via registro C (ex: LD C, 0xBF -> 0E BF)
+# Procura sequência: 3E <val> ED 79 (OUT (C), A) 3E 81 ED 79
+for i in range(len(rom) - 8):
+    if (rom[i] == 0x3E and rom[i+2] == 0xED and rom[i+3] == 0x79 and
+        rom[i+4] == 0x3E and rom[i+5] == 0x81 and rom[i+6] == 0xED and rom[i+7] == 0x79):
+        val_reg1 = rom[i+1]
+        print(f"Encontrado escrita VDP Reg 1 (via C) em {hex(i)}: valor = {hex(val_reg1)}")
+        if (val_reg1 & 0x40) == 0:
+            rom[i+1] = val_reg1 | 0x40
+            alteracoes_vdp += 1
+            print(f"  -> Corrigido para {hex(rom[i+1])} (Display ON)")
 
-if hook_addr is None:
-    raise RuntimeError("Nenhum bloco vazio de 32 bytes encontrado nos primeiros 32KB!")
+print(f"Total de correções diretas no VDP Reg 1: {alteracoes_vdp}")
 
-print(f"Espaço livre confirmado encontrado em: {hex(hook_addr)}")
-
-# 3. Lê o salto do boot original: F3 ED 56 C3 LL HH
-bytes_boot = rom[0x0000:0x0006]
-if bytes_boot[0:4] != bytearray([0xF3, 0xED, 0x56, 0xC3]):
-    raise ValueError(f"Boot inesperado: {bytes_boot.hex(' ')}")
-
-destino_original = bytes_boot[4] | (bytes_boot[5] << 8)
-
-# 4. Monta a rotina mínima de inicialização do Sega Mapper + VDP Mode 4
-# Isso replica exatamente o estado inicial que o Kega Fusion entrega ao jogo
-rotina_init = bytearray([
-    # Configura Sega Mapper (Pages 0, 1, 2 nos Slots 0, 1, 2)
-    0x3E, 0x00,             # LD A, 0x00
-    0x32, 0xFC, 0xFF,       # LD (0xFFFC), A
-    0x32, 0xFD, 0xFF,       # LD (0xFFFD), A
-    0x3C,                   # INC A (1)
-    0x32, 0xFE, 0xFF,       # LD (0xFFFE), A
-    0x3C,                   # INC A (2)
-    0x32, 0xFF, 0xFF,       # LD (0xFFFF), A
-
-    # Garante VDP Reg 0 = 0x04 (Mode 4) e Reg 1 = 0x60 (Display ON + VBlank IRQ)
-    0x3E, 0x04,             # LD A, 0x04
-    0xD3, 0xBF,             # OUT (0xBF), A
-    0x3E, 0x80,             # LD A, 0x80
-    0xD3, 0xBF,             # OUT (0xBF), A
-
-    0x3E, 0x60,             # LD A, 0x60
-    0xD3, 0xBF,             # OUT (0xBF), A
-    0x3E, 0x81,             # LD A, 0x81
-    0xD3, 0xBF,             # OUT (0xBF), A
-
-    # Restaura IM 1 e salta para o ponto de entrada original do jogo
-    0xED, 0x56,             # IM 1
-    0xC3, destino_original & 0xFF, (destino_original >> 8) & 0xFF
-])
-
-# Grava a rotina no bloco livre encontrado
-rom[hook_addr : hook_addr + len(rotina_init)] = rotina_init
-
-# Atualiza os 6 bytes de 0x0000 para: F3 (DI), C3 LL HH (JP hook_addr), 00 (NOP)
-rom[0x0000:0x0006] = bytearray([
-    0xF3,
-    0xC3, hook_addr & 0xFF, (hook_addr >> 8) & 0xFF,
-    0x00, 0x00
-])
-
-# 5. Atualiza tamanho e Checksum no header TMR SEGA
-codigos_tamanho = {32768: 0x0C, 65536: 0x0E, 131072: 0x0F, 262144: 0x00}
-rom[0x7FFF] = (rom[0x7FFF] & 0xF0) | codigos_tamanho.get(tamanho_alvo, 0x0F)
+# 4. Recalcula e grava o Checksum oficial de 16 bits em 0x7FFA
 csum = calcular_checksum_sms(rom, 0x8000)
 struct.pack_into("<H", rom, 0x7FFA, csum)
+print(f"Checksum atualizado em 0x7FFA: {hex(csum)}")
 
 with open(OUTPUT_ROM, "wb") as f:
     f.write(rom)
-
-print(f"Patch aplicado com sucesso em {hex(hook_addr)} -> {hex(destino_original)}!")
