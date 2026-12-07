@@ -14,10 +14,8 @@ def calcular_checksum_sms(data, tamanho_calculo):
 with open(INPUT_ROM, "rb") as f:
     rom = bytearray(f.read())
 
-# 1. Expande para 128KB (131072 bytes) para ter espaço 100% livre no final e ajusta Header TMR SEGA
-# 0x4F = Região Export (0x4) + 128KB (0xF)
-rom.extend(b'\xFF' * (131072 - len(rom)))
-rom[0x7FFF] = 0x4F
+# 1. Header TMR SEGA: 0x4C -> 0x4E (64KB)
+rom[0x7FFF] = 0x4E
 
 # Espaço livre confirmado em 0x3FA6 (90 bytes livres no Banco 0 fixo)
 base_livre = 0x3FA6
@@ -89,18 +87,25 @@ rotina_upd_segura = bytearray([
 rom[addr_upd_segura : addr_upd_segura + len(rotina_upd_segura)] = rotina_upd_segura
 rom[idx_upd : idx_upd + 3] = bytearray([0xC3, addr_upd_segura & 0xFF, (addr_upd_segura >> 8) & 0xFF])
 
-# 5. Rotina de Boot Limpo no Banco 4 (offset físico 0x10000, mapeado em 0x8000):
-#    - Zera toda a RAM ($C000 a $DFFF) para apagar lixo do menu do EverDrive (elimina o 'A' na tela!)
-#    - Executa BootDelayLoop ($4000) para estabilizar o VDP do Mega Drive
-#    - Restaura mapeador padrão e pula para 0x0401 (main)
-offset_banco4 = 0x10000
+# 5. Procura um bloco livre de 64 bytes (0x00 ou 0xFF) no Banco 1 (0x4000..0x7FA0)
+#    para hospedar a limpeza de RAM ($C000..$DFFF) + BootDelayLoop ($4000) do Mega Drive!
+addr_boot_hw = None
+for addr in range(0x4000, 0x7FA0):
+    bloco = rom[addr-8 : addr+64]
+    if all(b == 0xFF for b in bloco) or all(b == 0x00 for b in bloco):
+        addr_boot_hw = addr
+        break
+
+assert addr_boot_hw is not None, "Nenhum bloco livre de 64 bytes encontrado no Banco 1!"
+print(f"Espaço livre encontrado no Banco 1 em {hex(addr_boot_hw)} para Cold Boot (Mega Drive).")
+
 rotina_boot_real_hw = bytearray([
-    # Zera RAM $C000..$DFFF (8192 bytes)
+    # Zera toda a RAM ($C000..$DFFF) para apagar lixo do EverDrive (elimina o 'A' fantasma!)
     0x21, 0x00, 0xC0,       # LD HL, 0xC000
     0x11, 0x01, 0xC0,       # LD DE, 0xC001
     0x01, 0xFF, 0x1F,       # LD BC, 0x1FFF
     0x36, 0x00,             # LD (HL), 0x00
-    0xED, 0xB0,             # LDIR (preenche toda a RAM com 0x00)
+    0xED, 0xB0,             # LDIR
 
     # BootDelayLoop ($4000) para estabilizar VDP do Mega Drive após chaveamento do flashcart
     0x01, 0x00, 0x40,       # LD BC, 0x4000
@@ -109,29 +114,15 @@ rotina_boot_real_hw = bytearray([
     0xB1,                   # OR C
     0x20, 0xFB,             # JR NZ, loop
 
-    # Restaura mapeador padrão (Banks 0, 1, 2)
-    0x3E, 0x00,             # LD A, 0x00
-    0x32, 0xFC, 0xFF,       # LD (0xFFFC), A
-    0x32, 0xFD, 0xFF,       # LD (0xFFFD), A
-    0x3C,                   # INC A (1)
-    0x32, 0xFE, 0xFF,       # LD (0xFFFE), A
-    0x3C,                   # INC A (2)
-    0x32, 0xFF, 0xFF,       # LD (0xFFFF), A
-
-    0xED, 0x56,             # IM 1
-    0xC3, 0x01, 0x04        # JP 0x0401 (main original)
+    # Salta para o main original (0x0401)
+    0xC3, 0x01, 0x04        # JP 0x0401
 ])
-rom[offset_banco4 : offset_banco4 + len(rotina_boot_real_hw)] = rotina_boot_real_hw
+rom[addr_boot_hw : addr_boot_hw + len(rotina_boot_real_hw)] = rotina_boot_real_hw
 
-# No boot 0x0000 (6 bytes originais: F3 ED 56 C3 01 04), mapeamos o Banco 4 em 0x8000 e pulamos!
-# 6 bytes exatos? Precisamos de 9 bytes (F3 3E 04 32 FF FF C3 00 80), então usamos 0x0008 (RST 08, não usado pelo SAM!)
-assert all(b in (0x00, 0xFF) for b in rom[0x0008:0x0018]), "0x0008 não está vazio!"
-rom[0x0000:0x0006] = bytearray([0xF3, 0xC3, 0x08, 0x00, 0x00, 0x00]) # DI; JP 0x0008; NOP; NOP
-rom[0x0008:0x0010] = bytearray([
-    0x3E, 0x04,             # LD A, 4 (Banco 4)
-    0x32, 0xFF, 0xFF,       # LD (0xFFFF), A
-    0xC3, 0x00, 0x80        # JP 0x8000
-])
+# Atualiza apenas o destino do JP em 0x0003..0x0005 (mantendo F3 ED 56 C3 intactos!)
+assert rom[0x0000:0x0006] == bytearray([0xF3, 0xED, 0x56, 0xC3, 0x01, 0x04]), "Boot inesperado!"
+rom[0x0004] = addr_boot_hw & 0xFF
+rom[0x0005] = (addr_boot_hw >> 8) & 0xFF
 
 # 6. SAM_Screen_On / Off (modo 192 linhas)
 for i in range(0x0000, 0x4000):
@@ -144,7 +135,7 @@ for i in range(0x0000, 0x4000):
 # 7. Checksum TMR SEGA em 0x7FFA
 csum = calcular_checksum_sms(rom, 0x8000)
 struct.pack_into("<H", rom, 0x7FFA, csum)
-print("Patch para Mega Drive / EverDrive (Cold Boot) aplicado com sucesso!")
+print(f"Sucesso! Cold Boot em {hex(addr_boot_hw)}, Checksum: {hex(csum)}")
 
 with open(OUTPUT_ROM, "wb") as f:
     f.write(rom)
