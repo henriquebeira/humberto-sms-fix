@@ -14,47 +14,74 @@ def calcular_checksum_sms(data, tamanho_calculo):
 with open(INPUT_ROM, "rb") as f:
     rom = bytearray(f.read())
 
-# 1. Corrige o byte de tamanho do Header TMR SEGA em 0x7FFF
-# Estava 0x4C (Export + 32KB). Mudamos para 0x4E (Export + 64KB)
+# Mostra o contexto da rotina de vídeo encontrada em 0x0A2D
+print(f"Contexto 0x0A10..0x0A40: {rom[0x0A10:0x0A40].hex(' ')}")
+
+# 1. Corrige o byte de tamanho do Header TMR SEGA em 0x7FFF para 64KB (0x4E)
 rom[0x7FFF] = 0x4E
-print(f"Byte 0x7FFF atualizado para: {hex(rom[0x7FFF])}")
 
-# 2. Procura todas as escritas no Registrador 1 do VDP (LD A, val -> 3E XX; OUT (0xBF), A -> D3 BF; LD A, 0x81 -> 3E 81; OUT (0xBF), A -> D3 BF)
-# Se o jogo escrever no Reg 1 com o bit 6 (0x40 = Screen ON) desligado, ativamos o bit 6!
-alteracoes_vdp = 0
-for i in range(len(rom) - 8):
-    # Padrão: 3E <val> D3 BF 3E 81 D3 BF
-    if (rom[i] == 0x3E and rom[i+2] == 0xD3 and rom[i+3] == 0xBF and
-        rom[i+4] == 0x3E and rom[i+5] == 0x81 and rom[i+6] == 0xD3 and rom[i+7] == 0xBF):
-        val_reg1 = rom[i+1]
-        print(f"Encontrado escrita VDP Reg 1 em {hex(i)}: valor = {hex(val_reg1)}")
-        # Garante bit 6 (0x40 = Display Enable) ativo
-        if (val_reg1 & 0x40) == 0:
-            rom[i+1] = val_reg1 | 0x40
-            alteracoes_vdp += 1
-            print(f"  -> Corrigido para {hex(rom[i+1])} (Display ON)")
+# 2. Procura um espaço 100% vazio (32 bytes de 0xFF) nos primeiros 32KB (0x0100..0x7FEF)
+hook_addr = None
+for addr in range(0x0100, 0x7FC0):
+    if all(b == 0xFF for b in rom[addr-8:addr+40]):
+        hook_addr = addr
+        break
 
-    # Verifica também escrita no Reg 0 (0x80) para garantir Mode 4 (bit 2 = 0x04)
-    if (rom[i] == 0x3E and rom[i+2] == 0xD3 and rom[i+3] == 0xBF and
-        rom[i+4] == 0x3E and rom[i+5] == 0x80 and rom[i+6] == 0xD3 and rom[i+7] == 0xBF):
-        val_reg0 = rom[i+1]
-        print(f"Encontrado escrita VDP Reg 0 em {hex(i)}: valor = {hex(val_reg0)}")
+if hook_addr is None:
+    raise RuntimeError("Nenhum bloco vazio encontrado!")
 
-# 3. Também verifica se o jogo usa porta de controle VDP via registro C (ex: LD C, 0xBF -> 0E BF)
-# Procura sequência: 3E <val> ED 79 (OUT (C), A) 3E 81 ED 79
-for i in range(len(rom) - 8):
-    if (rom[i] == 0x3E and rom[i+2] == 0xED and rom[i+3] == 0x79 and
-        rom[i+4] == 0x3E and rom[i+5] == 0x81 and rom[i+6] == 0xED and rom[i+7] == 0x79):
-        val_reg1 = rom[i+1]
-        print(f"Encontrado escrita VDP Reg 1 (via C) em {hex(i)}: valor = {hex(val_reg1)}")
-        if (val_reg1 & 0x40) == 0:
-            rom[i+1] = val_reg1 | 0x40
-            alteracoes_vdp += 1
-            print(f"  -> Corrigido para {hex(rom[i+1])} (Display ON)")
+# 3. Em 0x0A2D temos exatamente 8 bytes:
+# 3E 64 D3 BF 3E 81 D3 BF (LD A, 0x64; OUT (0xBF), A; LD A, 0x81; OUT (0xBF), A)
+# Vamos substituir esses 8 bytes por um CALL hook_addr (3 bytes) + 5 NOPs (0x00)
+alvo_vdp = 0x0A2D
+if rom[alvo_vdp:alvo_vdp+8] != bytearray([0x3E, 0x64, 0xD3, 0xBF, 0x3E, 0x81, 0xD3, 0xBF]):
+    raise ValueError(f"Bytes inesperados em 0x0A2D: {rom[alvo_vdp:alvo_vdp+8].hex(' ')}")
 
-print(f"Total de correções diretas no VDP Reg 1: {alteracoes_vdp}")
+rom[alvo_vdp:alvo_vdp+8] = bytearray([
+    0xCD, hook_addr & 0xFF, (hook_addr >> 8) & 0xFF,  # CALL hook_addr (3 bytes)
+    0x00, 0x00, 0x00, 0x00, 0x00                      # 5 NOPs (5 bytes)
+])
 
-# 4. Recalcula e grava o Checksum oficial de 16 bits em 0x7FFA
+# 4. Na rotina injetada (hook_addr), configuramos TODOS os registradores críticos do Modo 4
+# antes de executar o comando original (Reg 1 = 0x64) e retornar (RET)!
+rotina_modo4 = bytearray([
+    # Reg 0 = 0x04 (ATIVA MODO 4 DO MASTER SYSTEM - Essencial para o BlastEm!)
+    0x3E, 0x04,             # LD A, 0x04
+    0xD3, 0xBF,             # OUT (0xBF), A
+    0x3E, 0x80,             # LD A, 0x80
+    0xD3, 0xBF,             # OUT (0xBF), A
+
+    # Reg 2 = 0xFF (Name Table base address 0x3800)
+    0x3E, 0xFF,             # LD A, 0xFF
+    0xD3, 0xBF,             # OUT (0xBF), A
+    0x3E, 0x82,             # LD A, 0x82
+    0xD3, 0xBF,             # OUT (0xBF), A
+
+    # Reg 5 = 0xFF (Sprite Attribute Table base address 0x3F00)
+    0x3E, 0xFF,             # LD A, 0xFF
+    0xD3, 0xBF,             # OUT (0xBF), A
+    0x3E, 0x85,             # LD A, 0x85
+    0xD3, 0xBF,             # OUT (0xBF), A
+
+    # Reg 6 = 0xFF (Sprite Pattern Generator base address 0x2000)
+    0x3E, 0xFF,             # LD A, 0xFF
+    0xD3, 0xBF,             # OUT (0xBF), A
+    0x3E, 0x86,             # LD A, 0x86
+    0xD3, 0xBF,             # OUT (0xBF), A
+
+    # Executa a instrução original que estava em 0x0A2D (Reg 1 = 0x64: Display ON + VBlank IRQ)
+    0x3E, 0x64,             # LD A, 0x64
+    0xD3, 0xBF,             # OUT (0xBF), A
+    0x3E, 0x81,             # LD A, 0x81
+    0xD3, 0xBF,             # OUT (0xBF), A
+
+    0xC9                    # RET (volta para 0x0A35)
+])
+
+rom[hook_addr : hook_addr + len(rotina_modo4)] = rotina_modo4
+print(f"Hook Modo 4 aplicado com sucesso: 0x0A2D -> CALL {hex(hook_addr)}")
+
+# 5. Atualiza o Checksum no header TMR SEGA
 csum = calcular_checksum_sms(rom, 0x8000)
 struct.pack_into("<H", rom, 0x7FFA, csum)
 print(f"Checksum atualizado em 0x7FFA: {hex(csum)}")
