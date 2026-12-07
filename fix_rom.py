@@ -87,20 +87,19 @@ rotina_upd_segura = bytearray([
 rom[addr_upd_segura : addr_upd_segura + len(rotina_upd_segura)] = rotina_upd_segura
 rom[idx_upd : idx_upd + 3] = bytearray([0xC3, addr_upd_segura & 0xFF, (addr_upd_segura >> 8) & 0xFF])
 
-# 5. Procura bloco livre de 64 bytes no Banco 1 (antes de 0x7F80 para não encostar no header SDSC!)
+# 5. Procura um bloco livre de apenas 28 bytes (0x00 ou 0xFF) antes do TMR SEGA (0x7FF0)
 addr_boot_hw = None
-for addr in range(0x4000, 0x7F50):
-    bloco = rom[addr-8 : addr+64]
+for addr in range(0x4000, 0x7FD0):
+    bloco = rom[addr : addr+28]
     if all(b == 0xFF for b in bloco) or all(b == 0x00 for b in bloco):
         addr_boot_hw = addr
         break
 
-assert addr_boot_hw is not None, "Nenhum bloco livre encontrado no Banco 1!"
+assert addr_boot_hw is not None, "Nenhum bloco livre de 28 bytes encontrado!"
 
-# Lê dinamicamente o salto em 0x0000..0x0005 (F3 ED 56 C3 LL HH)
 assert rom[0x0000:0x0004] == bytearray([0xF3, 0xED, 0x56, 0xC3]), f"Boot inesperado: {rom[0x0000:0x0006].hex(' ')}"
 main_lo, main_hi = rom[0x0004], rom[0x0005]
-print(f"Main original encontrado em: {hex(main_lo | (main_hi << 8))} | Cold Boot em: {hex(addr_boot_hw)}")
+print(f"Main original em: {hex(main_lo | (main_hi << 8))} | Cold Boot em: {hex(addr_boot_hw)}")
 
 rotina_boot_real_hw = bytearray([
     # Zera toda a RAM ($C000..$DFFF) para apagar lixo do EverDrive
@@ -117,7 +116,7 @@ rotina_boot_real_hw = bytearray([
     0xB1,                   # OR C
     0x20, 0xFB,             # JR NZ, loop
 
-    # Salta para o main original lido dinamicamente
+    # Salta para o main original
     0xC3, main_lo, main_hi  # JP main
 ])
 rom[addr_boot_hw : addr_boot_hw + len(rotina_boot_real_hw)] = rotina_boot_real_hw
