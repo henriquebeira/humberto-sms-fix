@@ -14,61 +14,25 @@ def calcular_checksum_sms(data, tamanho_calculo):
 with open(INPUT_ROM, "rb") as f:
     rom = bytearray(f.read())
 
-# 1. Corrige Header TMR SEGA (0x7FFF: 0x4C -> 0x4E para 64KB)
+# 1. Header TMR SEGA: 0x4C -> 0x4E (64KB)
 rom[0x7FFF] = 0x4E
-print("1. Header 0x7FFF ajustado para 0x4E (64KB).")
 
-# 2. Corrige tabela _Data do DefaultInitialiseVDP em 0x1156 (0xA4 -> 0xA0 e Reg 7 -> 0x00)
-tabela_addr = 0x1156
-print(f"Tabela VDP original em 0x1156: {rom[tabela_addr:tabela_addr+18].hex(' ')}")
-if rom[tabela_addr+2] == 0xA4 and rom[tabela_addr+3] == 0x81:
-    rom[tabela_addr+2] = 0xA0   # Reg 1 = %10100000 (192 linhas padrão SMS1)
-if rom[tabela_addr+11] == 0x87:
-    rom[tabela_addr+10] = 0x00  # Reg 7 = borda preta (0x00)
-print(f"2. Tabela VDP corrigida em 0x1156: {rom[tabela_addr:tabela_addr+18].hex(' ')}")
-
-# 3. Corrige SAM_Screen_On em 0x0A2D (0xE4 -> 0xE0) e qualquer outro 0xA4/0xE4 no Reg 1
-if rom[0x0A2D:0x0A35] == bytearray([0x3E, 0xE4, 0xD3, 0xBF, 0x3E, 0x81, 0xD3, 0xBF]):
-    rom[0x0A2E] = 0xE0
-    print("3a. SAM_Screen_On em 0x0A2D corrigido (0xE4 -> 0xE0).")
-
-for i in range(0x0000, 0x4000):
-    if rom[i] == 0x3E and rom[i+2] == 0xD3 and rom[i+3] == 0xBF and rom[i+4] == 0x3E and rom[i+5] == 0x81:
-        if rom[i+1] == 0xA4:
-            rom[i+1] = 0xA0
-            print(f"3b. SAM_Screen_Off em {hex(i)} corrigido (0xA4 -> 0xA0).")
-        elif rom[i+1] == 0xE4:
-            rom[i+1] = 0xE0
-            print(f"3c. SAM_Screen_On em {hex(i)} corrigido (0xE4 -> 0xE0).")
-
-# 4. Usa o espaço livre confirmado em 0x3FA6 (86 bytes livres antes de 0x4000)
-# para hospedar as rotinas seguras SEM OTIR (iguais ao seu fix do GTA 6):
-# - New_DefaultInitialiseVDP (20 bytes)
-# - New_LoadPalette (20 bytes)
-# - Boot_Mapper_And_Delay (25 bytes)
+# 2. Encontra o espaço livre confirmado em 0x3FA6 (86 bytes de 0x00 antes de 0x4000)
 base_livre = 0x3FA6
+assert all(b == 0x00 for b in rom[base_livre : base_livre + 80]), "0x3FA6 não está vazio!"
 
-# A) New_DefaultInitialiseVDP (substitui OTIR de 0x115A por loop lento com OUT (C), A)
-addr_vdp = base_livre
-rotina_vdp = bytearray([
-    0xF5, 0xE5, 0xC5,       # PUSH AF, HL, BC
-    0x21, 0x56, 0x11,       # LD HL, 0x1156
-    0x06, 0x12,             # LD B, 18
-    0x0E, 0xBF,             # LD C, 0xBF
-    0x7E,                   # loop: LD A, (HL)
-    0xED, 0x79,             # OUT (C), A
-    0x23,                   # INC HL
-    0x10, 0xFA,             # DJNZ loop
-    0xC1, 0xE1, 0xF1, 0xC9  # POP BC, HL, AF; RET
+# 3. Corrige LoadPalette usando busca exata de bytes (sem endereço fixo!)
+# Padrão exato de LoadPalette (18 bytes):
+# F5 C5 E5 79 D3 BF 3E C0 D3 BF 0E BE ED B3 E1 C1 F1 C9
+padrao_load_palette = bytearray([
+    0xF5, 0xC5, 0xE5, 0x79, 0xD3, 0xBF, 0x3E, 0xC0, 0xD3, 0xBF,
+    0x0E, 0xBE, 0xED, 0xB3, 0xE1, 0xC1, 0xF1, 0xC9
 ])
-rom[addr_vdp : addr_vdp + len(rotina_vdp)] = rotina_vdp
-# Redireciona 0x115A (E5 C5 21 56 11...) -> JP addr_vdp
-rom[0x115A : 0x115D] = bytearray([0xC3, addr_vdp & 0xFF, (addr_vdp >> 8) & 0xFF])
-print(f"4a. DefaultInitialiseVDP (0x115A) redirecionado para loop seguro em {hex(addr_vdp)}.")
+idx_pal = rom.find(padrao_load_palette)
+assert idx_pal != -1, "LoadPalette não encontrado!"
 
-# B) New_LoadPalette (substitui OTIR de 0x11CF por loop lento com OUT (0xBE), A)
-addr_pal = addr_vdp + len(rotina_vdp)
-rotina_pal = bytearray([
+addr_pal_segura = base_livre
+rotina_pal_segura = bytearray([
     0xF5, 0xC5, 0xE5,       # PUSH AF, BC, HL
     0x79, 0xD3, 0xBF,       # LD A, C; OUT (0xBF), A
     0x3E, 0xC0, 0xD3, 0xBF, # LD A, 0xC0; OUT (0xBF), A
@@ -78,37 +42,62 @@ rotina_pal = bytearray([
     0x10, 0xFA,             # DJNZ loop
     0xE1, 0xC1, 0xF1, 0xC9  # POP HL, BC, AF; RET
 ])
-rom[addr_pal : addr_pal + len(rotina_pal)] = rotina_pal
-# Redireciona 0x11CF (F5 C5 E5 79 D3 BF...) -> JP addr_pal
-rom[0x11CF : 0x11D2] = bytearray([0xC3, addr_pal & 0xFF, (addr_pal >> 8) & 0xFF])
-print(f"4b. LoadPalette (0x11CF) redirecionado para loop seguro em {hex(addr_pal)}.")
+rom[addr_pal_segura : addr_pal_segura + len(rotina_pal_segura)] = rotina_pal_segura
+rom[idx_pal : idx_pal + 3] = bytearray([0xC3, addr_pal_segura & 0xFF, (addr_pal_segura >> 8) & 0xFF])
+print(f"LoadPalette encontrado em {hex(idx_pal)} -> redirecionado para {hex(addr_pal_segura)}")
 
-# C) Boot_Mapper_And_Delay (inicializa $FFFC..$FFFF + BootDelayLoop $4000 antes de pular para 0x0401)
-addr_boot = addr_pal + len(rotina_pal)
-rotina_boot = bytearray([
-    0x3E, 0x00,             # LD A, 0x00
-    0x32, 0xFC, 0xFF,       # LD (0xFFFC), A
-    0x32, 0xFD, 0xFF,       # LD (0xFFFD), A
-    0x3C,                   # INC A
-    0x32, 0xFE, 0xFF,       # LD (0xFFFE), A
-    0x3C,                   # INC A
-    0x32, 0xFF, 0xFF,       # LD (0xFFFF), A
-    0x01, 0x00, 0x40,       # LD BC, 0x4000 (BootDelayLoop do seu fix)
-    0x0B,                   # loop: DEC BC
-    0x78,                   # LD A, B
-    0xB1,                   # OR C
-    0x20, 0xFB,             # JR NZ, loop
-    0xED, 0x56,             # IM 1
-    0xC3, 0x01, 0x04        # JP 0x0401 (main original)
+# 4. Corrige DefaultInitialiseVDP usando busca exata pelo prefixo E5 C5 21 <LL> <HH> 06 12 0E BF ED B3 C1 E1 C9
+idx_vdp = -1
+for i in range(0x1000, 0x1300):
+    if (rom[i] == 0xE5 and rom[i+1] == 0xC5 and rom[i+2] == 0x21 and
+        rom[i+5] == 0x06 and rom[i+6] == 0x12 and rom[i+7] == 0x0E and
+        rom[i+8] == 0xBF and rom[i+9] == 0xED and rom[i+10] == 0xB3 and
+        rom[i+11] == 0xC1 and rom[i+12] == 0xE1 and rom[i+13] == 0xC9):
+        idx_vdp = i
+        break
+
+assert idx_vdp != -1, "DefaultInitialiseVDP não encontrado!"
+ptr_tabela_lo = rom[idx_vdp + 3]
+ptr_tabela_hi = rom[idx_vdp + 4]
+addr_tabela = ptr_tabela_lo | (ptr_tabela_hi << 8)
+print(f"DefaultInitialiseVDP encontrado em {hex(idx_vdp)}, tabela _Data em {hex(addr_tabela)}")
+
+# Corrige a tabela _Data (Reg 1: 0xA4 -> 0xA0 e Reg 7: 0xFF -> 0x00)
+if rom[addr_tabela + 2] == 0xA4:
+    rom[addr_tabela + 2] = 0xA0
+if rom[addr_tabela + 11] == 0x87:
+    rom[addr_tabela + 10] = 0x00
+
+addr_vdp_segura = addr_pal_segura + len(rotina_pal_segura)
+rotina_vdp_segura = bytearray([
+    0xF5, 0xE5, 0xC5,               # PUSH AF, HL, BC
+    0x21, ptr_tabela_lo, ptr_tabela_hi, # LD HL, addr_tabela
+    0x06, 0x12,                     # LD B, 18
+    0x0E, 0xBF,                     # LD C, 0xBF
+    0x7E,                           # loop: LD A, (HL)
+    0xED, 0x79,                     # OUT (C), A
+    0x23,                           # INC HL
+    0x10, 0xFA,                     # DJNZ loop
+    0xC1, 0xE1, 0xF1, 0xC9          # POP BC, HL, AF; RET
 ])
-rom[addr_boot : addr_boot + len(rotina_boot)] = rotina_boot
-rom[0x0000 : 0x0006] = bytearray([0xF3, 0xC3, addr_boot & 0xFF, (addr_boot >> 8) & 0xFF, 0x00, 0x00])
-print(f"4c. BootDelayLoop + Sega Mapper gravados em {hex(addr_boot)} (termina em {hex(addr_boot + len(rotina_boot))}).")
+rom[addr_vdp_segura : addr_vdp_segura + len(rotina_vdp_segura)] = rotina_vdp_segura
+rom[idx_vdp : idx_vdp + 3] = bytearray([0xC3, addr_vdp_segura & 0xFF, (addr_vdp_segura >> 8) & 0xFF])
+print(f"DefaultInitialiseVDP redirecionado para {hex(addr_vdp_segura)}")
 
-# 5. Recalcula Checksum TMR SEGA em 0x7FFA
+# 5. Corrige SAM_Screen_On (0xE4 -> 0xE0) e SAM_Screen_Off (0xA4 -> 0xA0)
+for i in range(0x0000, 0x4000):
+    if rom[i] == 0x3E and rom[i+2] == 0xD3 and rom[i+3] == 0xBF and rom[i+4] == 0x3E and rom[i+5] == 0x81:
+        if rom[i+1] == 0xA4:
+            rom[i+1] = 0xA0
+            print(f"SAM_Screen_Off corrigido em {hex(i)}")
+        elif rom[i+1] == 0xE4:
+            rom[i+1] = 0xE0
+            print(f"SAM_Screen_On corrigido em {hex(i)}")
+
+# 6. Atualiza Checksum TMR SEGA em 0x7FFA
 csum = calcular_checksum_sms(rom, 0x8000)
 struct.pack_into("<H", rom, 0x7FFA, csum)
-print(f"5. Checksum atualizado em 0x7FFA: {hex(csum)}")
+print(f"Checksum atualizado: {hex(csum)}")
 
 with open(OUTPUT_ROM, "wb") as f:
     f.write(rom)
